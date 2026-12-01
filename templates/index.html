@@ -457,6 +457,32 @@
             document.getElementById('paperId').value = id;
         }
 
+        async function rescanPaper(pid, count) {
+            // 重抓：忽略已有进度，从第 1 题重新抓。
+            // 适用于旧数据缺配图/缺答案的情况——那种数据续爬会直接跳过。
+            let msg = '题库 ' + pid + ' 现有 ' + count + ' 题。\n\n' +
+                      '重抓会：\n' +
+                      '  1. 把现有进度归档（不删除，可在 data/ 里找回）\n' +
+                      '  2. 从第 1 题开始重新抓取\n\n' +
+                      '数据量大时耗时较长（约 1000 题需 30-40 分钟）。\n确定开始吗？';
+            if (!confirm(msg)) return;
+
+            let mode = (document.getElementById('readMode') || {}).value || 'hybrid';
+            try {
+                let r = await fetch('/api/start', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ paper_id: pid, mode: mode, fresh: true })
+                });
+                let d = await r.json();
+                if (!r.ok) { showToast(d.error || '启动失败', 'error'); return; }
+                showToast('已开始重抓 ' + pid + '，从第 1 题开始', 'success');
+                startPolling();
+            } catch (e) {
+                showToast('请求失败: ' + e.message, 'error');
+            }
+        }
+
         async function auditPaper(pid) {
             // 1) 先核对
             let rep;
@@ -523,11 +549,12 @@
                         '</div>' +
                         '<div class="file-meta">' +
                             '<button class="btn btn-ghost btn-sm" onclick="setId(\'' + esc(h.paper_id) + '\');switchTab(\'single\');">继续爬</button>' +
+                            '<button class="btn btn-ghost btn-sm" onclick="rescanPaper(\'' + esc(h.paper_id) + '\',' + h.count + ')" style="color:#d4380d;">重抓</button>' +
                             '<button class="btn btn-ghost btn-sm" onclick="auditPaper(\'' + esc(h.paper_id) + '\')">核对补全</button>' +
-                            '<a class="btn btn-download" href="/api/export/' + encodeURIComponent(h.paper_id) + '?format=xlsx" download>Excel</a>' +
-                            '<a class="btn btn-download" href="/api/export/' + encodeURIComponent(h.paper_id) + '?format=docx" download style="background:#2b579a;">Word</a>' +
-                            '<a class="btn btn-download" href="/api/export/' + encodeURIComponent(h.paper_id) + '?format=csv" download style="background:#fa8c16;">CSV</a>' +
-                            '<a class="btn btn-download" href="/api/export/' + encodeURIComponent(h.paper_id) + '?format=json" download style="background:#722ed1;">JSON</a>' +
+                            '<a class="btn btn-download" href="/api/export/' + encodeURIComponent(h.paper_id) + '?format=xlsx" download="kaoshibao_' + esc(h.paper_id) + '.xlsx">Excel</a>' +
+                            '<a class="btn btn-download" href="/api/export/' + encodeURIComponent(h.paper_id) + '?format=docx" download="kaoshibao_' + esc(h.paper_id) + '.docx" style="background:#2b579a;">Word</a>' +
+                            '<a class="btn btn-download" href="/api/export/' + encodeURIComponent(h.paper_id) + '?format=csv" download="kaoshibao_' + esc(h.paper_id) + '.csv" style="background:#fa8c16;">CSV</a>' +
+                            '<a class="btn btn-download" href="/api/export/' + encodeURIComponent(h.paper_id) + '?format=json" download="kaoshibao_' + esc(h.paper_id) + '.json" style="background:#722ed1;">JSON</a>' +
                         '</div>' +
                     '</div>';
                 }).join('');
@@ -782,9 +809,17 @@
             try { await fetch(window.__p+'/api/remove/' + encodeURIComponent(taskId), { method: 'POST' }); } catch (e) {}
         }
 
+        // 记录哪些任务的日志是展开状态。
+        // 轮询会重建整个任务列表 DOM，不记住的话日志面板每次刷新都会缩回去。
+        let expandedLogs = new Set();
+
         function toggleLog(taskId) {
             let el = document.getElementById('log-' + taskId);
-            if (el) el.classList.toggle('show');
+            if (!el) return;
+            let willShow = !el.classList.contains('show');
+            el.classList.toggle('show');
+            if (willShow) expandedLogs.add(taskId);
+            else expandedLogs.delete(taskId);
         }
 
         function exportLog(taskId, paperId) {
@@ -934,16 +969,16 @@
                     '</div>' +
                     (t.message ? '<div class="task-message">' + esc(t.message) + '</div>' : '') +
                     '<div style="margin-top:4px;">' +
-                        '<span class="toggle-log" onclick="toggleLog(\'' + esc(t.task_id) + '\')">展开日志</span>' +
+                        '<span class="toggle-log" onclick="toggleLog(\'' + esc(t.task_id) + '\')">' + (expandedLogs.has(t.task_id) ? '收起日志' : '展开日志') + '</span>' +
                         (t.log && t.log.length > 0 ? ' <span class="toggle-log" onclick="exportLog(\'' + esc(t.task_id) + '\',\'' + esc(t.paper_id) + '\')">导出日志</span>' : '') +
                     '</div>' +
-                    '<div class="task-log" id="log-' + esc(t.task_id) + '">' + logs + '</div>' +
+                    '<div class="task-log' + (expandedLogs.has(t.task_id) ? ' show' : '') + '" id="log-' + esc(t.task_id) + '">' + logs + '</div>' +
                 '</div>';
             }).join('');
 
             taskList.forEach(function(t) {
                 let logEl = document.getElementById('log-' + t.task_id);
-                if (logEl) logEl.scrollTop = logEl.scrollHeight;
+                if (logEl && logEl.classList.contains('show')) logEl.scrollTop = logEl.scrollHeight;
             });
         }
 
@@ -998,9 +1033,9 @@
                 let exportLinks = '';
                 if (pidMatch) {
                     let pid = pidMatch[1];
-                    exportLinks = '<a class="btn btn-download" href="/api/export/' + pid + '?format=docx" download style="background:#2b579a;">Word</a>' +
-                                  '<a class="btn btn-download" href="/api/export/' + pid + '?format=csv" download style="background:#fa8c16;">CSV</a>' +
-                                  '<a class="btn btn-download" href="/api/export/' + pid + '?format=json" download style="background:#722ed1;">JSON</a>';
+                    exportLinks = '<a class="btn btn-download" href="/api/export/' + pid + '?format=docx" download="kaoshibao_' + pid + '.docx" style="background:#2b579a;">Word</a>' +
+                                  '<a class="btn btn-download" href="/api/export/' + pid + '?format=csv" download="kaoshibao_' + pid + '.csv" style="background:#fa8c16;">CSV</a>' +
+                                  '<a class="btn btn-download" href="/api/export/' + pid + '?format=json" download="kaoshibao_' + pid + '.json" style="background:#722ed1;">JSON</a>';
                 }
                 let checked = selectedFiles.has(f.name) ? 'checked' : '';
                 return '<div class="file-item">' +

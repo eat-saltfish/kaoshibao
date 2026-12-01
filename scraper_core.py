@@ -677,7 +677,7 @@ async def get_current_question_dom(page) -> dict | None:
     同时收集题干和选项里的 <img> 图片 URL（考试宝题目配图挂在
     .qusetion-title / .option 内部，src 指向 up.zaixiankaoshi.com）。
     """
-    data = await page.evaluate('''() => {
+    data = await page.evaluate(r'''() => {
         const r = { question: '', options: [], answer: '', analysis: '', type: '',
                     images: [], option_images: [] };
         // 过滤站点图标（icon_vip / nandu_ed / arrow 等），只留真正的题目配图
@@ -714,6 +714,7 @@ async def get_current_question_dom(page) -> dict | None:
             });
             if (oimgs.length) r.option_images.push({index: idx, images: oimgs});
         });
+        // 答案提取：按题型走不同分支。只认 .option.right 会让论述/简答题答案全丢。
         const rights = document.querySelectorAll('.option.right');
         if (rights.length > 0) {
             const answers = [];
@@ -721,7 +722,52 @@ async def get_current_question_dom(page) -> dict | None:
                 const icon = opt.querySelector('.before-icon');
                 if (icon) answers.push(icon.innerText.trim());
             });
+            if (answers.length === 0) {
+                rights.forEach((opt, i) => answers.push('ABCDEF'[i] || String(i + 1)));
+            }
             r.answer = answers.join(',');
+            r.answer_source = 'option.right';
+        } else {
+            // 论述/简答/填空：答案在 .ans-top 里的 <p>
+            // 注意：有的题答案整段就是一张图（textContent 只有「正确答案 纠错」），
+            // 这种情况下文字为空但图片有内容，不能因为文字为空就放弃。
+            const ansTop = document.querySelector('.answer-top .ans-top, .ans-top');
+            if (ansTop) {
+                const aimgs = [];
+                ansTop.querySelectorAll('img').forEach(im => {
+                    const src = im.getAttribute('src') || im.src || '';
+                    if (src && !src.startsWith('data:')) {
+                        aimgs.push({src: src, w: im.naturalWidth || 0, h: im.naturalHeight || 0});
+                    }
+                });
+
+                // 用 textContent，不用 innerText —— 后者依赖布局
+                const bEl = Array.from(ansTop.querySelectorAll('b'))
+                    .find(e => (e.textContent || '').includes('正确答案'));
+                let t = '';
+                if (bEl) {
+                    const p = bEl.parentElement.querySelector('p');
+                    if (p) t = (p.textContent || '').trim();
+                }
+                if (!t) {
+                    t = (ansTop.textContent || '').replace(/正确答案/g, '').replace(/纠错/g, '').trim();
+                }
+                t = t.replace(/\u2003/g, ' ').replace(/[ \t]+\n/g, '\n').trim();
+
+                if (t || aimgs.length) {
+                    r.answer = t;
+                    r.answer_source = 'ans-top';
+                    if (aimgs.length) r.answer_images = aimgs;
+                }
+            }
+            // 兜底：.right-ans
+            if (!r.answer) {
+                const ra = document.querySelector('.right-ans');
+                if (ra) {
+                    const t2 = (ra.textContent || '').replace(/正确答案/g, '').trim();
+                    if (t2) { r.answer = t2; r.answer_source = 'right-ans'; }
+                }
+            }
         }
         const analEl = document.querySelector('.answer-box-detail');
         if (analEl) {
@@ -770,26 +816,96 @@ async def get_current_question_hybrid(page) -> dict | None:
 
 
 async def _extract_answer_and_type(page) -> tuple[str, str]:
-    """从DOM提取正确答案和题型"""
-    answer = await page.evaluate('''() => {
+    """从DOM提取正确答案和题型。
+
+    答案位置因题型而异，必须按顺序全部尝试：
+
+      选择题   -> .option.right（正确选项高亮） 或 .right-ans
+      论述/简答 -> .ans-top p（长文本），.right-ans 在这个题型下是空的！
+      答案含图 -> .ans-top img
+
+    只认 .right-ans 会导致论述题答案全部丢失，这是原来的 bug。
+    """
+    result = await page.evaluate(r'''() => {
+        const norm = s => (s || '').replace(/\u2003/g, ' ').replace(/\s+\n/g, '\n').trim();
+
+        // 1) 选择题：正确选项被标记为 .option.right
         const rights = document.querySelectorAll('.option.right');
         if (rights.length > 0) {
-            const answers = [];
+            const letters = [];
             rights.forEach(opt => {
                 const icon = opt.querySelector('.before-icon');
-                if (icon) answers.push(icon.innerText.trim());
+                if (icon) letters.push(norm(icon.innerText));
             });
-            return answers.join(',');
+            // 多选题可能没有 before-icon，退化为取选项文本首字符
+            if (letters.length === 0) {
+                rights.forEach((opt, i) => letters.push('ABCDEF'[i] || String(i + 1)));
+            }
+            return {answer: letters.join(','), images: [], source: 'option.right'};
         }
-        const ansEl = document.querySelector('.right-ans');
-        if (ansEl) return ansEl.innerText.replace('正确答案', '').trim();
-        return '';
+
+        // 2) 论述/简答/填空：答案在 .ans-top 里的 <p>，且可能夹着图片
+        const ansTop = document.querySelector('.answer-top .ans-top, .ans-top');
+        if (ansTop) {
+            // 注意：不能用 cloneNode + innerText —— innerText 依赖布局，
+            // 脱离文档的节点取到的是空串。这里直接操作原节点再还原，或用 textContent。
+            const pick = () => {
+                // 优先取 <b>正确答案</b> 后面那个 <p>
+                const bEl = Array.from(ansTop.querySelectorAll('b'))
+                    .find(e => (e.textContent || '').includes('正确答案'));
+                if (bEl) {
+                    const p = bEl.parentElement.querySelector('p');
+                    if (p) {
+                        const t = (p.textContent || '').trim();
+                        if (t) return t;
+                    }
+                }
+                // 退化为整个 ans-top 的 textContent，去掉标签词
+                let t = (ansTop.textContent || '');
+                t = t.replace(/正确答案/g, '').replace(/纠错/g, '').trim();
+                return t;
+            };
+            const text = pick().replace(/\u2003/g, ' ').replace(/[ \t]+\n/g, '\n').trim();
+            // 有的题答案整段就是一张图，textContent 只有「正确答案 纠错」，
+            // 此时文字为空但图片有内容，不能因为文字空就放弃。
+            const images = [];
+            ansTop.querySelectorAll('img').forEach(im => {
+                const src = im.getAttribute('src') || im.src || '';
+                if (src && !src.startsWith('data:')) {
+                    images.push({src, w: im.naturalWidth || 0, h: im.naturalHeight || 0});
+                }
+            });
+            if (text || images.length) {
+                return {answer: text, images, source: 'ans-top'};
+            }
+        }
+
+        // 3) 兜底：.right-ans（某些题型答案直接放这里）
+        const ra = document.querySelector('.right-ans');
+        if (ra) {
+            const t = norm(ra.innerText).replace(/^正确答案\s*/, '');
+            if (t) {
+                const images = [];
+                ra.querySelectorAll('img').forEach(im => {
+                    const src = im.getAttribute('src') || im.src || '';
+                    if (src && !src.startsWith('data:')) {
+                        images.push({src, w: im.naturalWidth || 0, h: im.naturalHeight || 0});
+                    }
+                });
+                return {answer: t, images, source: 'right-ans'};
+            }
+        }
+
+        return {answer: '', images: [], source: null};
     }''')
     qtype = await page.evaluate('''() => {
         const el = document.querySelector('.topic-type');
         return el ? el.innerText.trim() : '';
     }''')
-    return answer, qtype
+    # 答案区图片挂在返回值里，由调用方合并进 图片/答案图片
+    _extract_answer_and_type.last_images = result.get('images') or []
+    _extract_answer_and_type.last_source = result.get('source')
+    return result.get('answer', ''), qtype
 
 
 def _enhance_and_ocr(img_path: str, scale: int = 3, contrast: float = 1.5, border: int = 25) -> str:
@@ -1074,6 +1190,10 @@ async def get_current_question(page, mode='ocr') -> dict | None:
     # （考试宝把图挂在 .qusetion-title / .option / .answer-box-detail 的 <img> 里）
     fig = await _extract_question_images(page)
 
+    # 答案区图片（论述题的答案可能整段是图）单独收集，
+    # 由 _extract_answer_and_type 顺带抽出来
+    ans_imgs = getattr(_extract_answer_and_type, 'last_images', []) or []
+
     return {
         'type': qtype,
         'question': question,
@@ -1083,6 +1203,7 @@ async def get_current_question(page, mode='ocr') -> dict | None:
         'images': fig.get('images', []),
         'option_images': fig.get('option_images', []),
         'analysis_images': fig.get('analysis_images', []),
+        'answer_images': ans_imgs,
     }
 
 
@@ -1094,6 +1215,12 @@ async def trigger_answer(page, question_type) -> bool:
         has_answer = await page.evaluate('''() => {
             if (document.querySelector('.option.right')) return true;
             if (document.querySelector('.right-ans, .correct-answer')) return true;
+            // 论述/简答题：答案在 .ans-top 里的 <p>，如果已经有内容就算显示过了
+            const ansTop = document.querySelector('.answer-top .ans-top, .ans-top');
+            if (ansTop) {
+                const t = (ansTop.innerText || '').replace(/\\s/g, '');
+                if (t.length > 3) return true;
+            }
             return false;
         }''')
         if has_answer:
@@ -1555,10 +1682,27 @@ def _is_valid_question_text(q_text: str) -> bool:
     return True
 
 
+def _question_key(data: dict) -> str:
+    """生成题目的去重键。
+
+    不能用「题干前 80 字」——题库里有大量短题干（本例 996 题中 433 题 <30 字），
+    像「节流盲室的特性是______。」这类前缀高度相似，前 80 字一撞就被误判成重复，
+    导致整题被丢弃（实测丢了 24 题）。
+
+    改用：完整题干 + 选项个数 + 选项文本，全量比对。
+    """
+    import hashlib
+    q = (data.get('question') or '').strip()
+    opts = data.get('options') or []
+    opt_sig = '|'.join(str(o).strip() for o in opts)
+    raw = f"{q}\x00{len(opts)}\x00{opt_sig}"
+    return hashlib.md5(raw.encode('utf-8')).hexdigest()
+
+
 def _add_question_if_new(data: dict[str, Any], questions: list, existing_keys: set,
                          paper_id: str, mode: str, progress_fn) -> bool:
     """去重并添加题目，返回是否为新题"""
-    q_key = data['question'][:80]
+    q_key = _question_key(data)
     if q_key in existing_keys:
         return False
     questions.append({
@@ -1573,6 +1717,11 @@ def _add_question_if_new(data: dict[str, Any], questions: list, existing_keys: s
     })
     if data.get('analysis_images'):
         questions[-1]['解析图片'] = data['analysis_images']
+    if data.get('answer_images'):
+        questions[-1]['答案图片'] = data['answer_images']
+    # 记录网站上的原始题号（从页面提取，便于定位漏抓的题）
+    if data.get('site_index') is not None:
+        questions[-1]['网站题号'] = data['site_index']
     existing_keys.add(q_key)
     if progress_fn:
         has_ans = sum(1 for q in questions if q.get('正确答案'))
@@ -1636,7 +1785,12 @@ async def collect_questions(page, paper_id, log_fn=None, stop_check=None, progre
     if existing_questions:
         questions = list(existing_questions)
         for q in questions:
-            existing_keys.add(str(q.get('题目', ''))[:80])
+            # 用与 _question_key 一致的口径重建去重键，
+            # 否则续爬时新抓的题会被误判成「已有」（或反之）
+            existing_keys.add(_question_key({
+                'question': q.get('题目', ''),
+                'options': q.get('选项') or [],
+            }))
 
     def log(msg):
         if log_fn:
@@ -1653,6 +1807,23 @@ async def collect_questions(page, paper_id, log_fn=None, stop_check=None, progre
 
         if not await _init_recite_mode(page, log_fn):
             return questions, 'error'
+
+        # 读取页面标注的总题数，最后用来核对是否抓全
+        declared = 0
+        try:
+            declared = await page.evaluate(r'''() => {
+                const t = document.body.innerText || '';
+                const m = t.match(/试题数量[：:]\s*(\d+)/);
+                if (m) return parseInt(m[1], 10);
+                // 备用：进度条 "986 / 996"
+                const m2 = t.match(/(\d+)\s*\/\s*(\d+)/);
+                if (m2) return parseInt(m2[2], 10);
+                return 0;
+            }''')
+            if declared:
+                log(f"网站标注题数: {declared}")
+        except Exception:
+            pass
 
         log("开始收集...")
         consecutive_failures = 0
@@ -1775,6 +1946,20 @@ async def collect_questions(page, paper_id, log_fn=None, stop_check=None, progre
         has_ans = sum(1 for q in questions if q.get('正确答案'))
         log(f"完成: {len(questions)} 题, 有答案 {has_ans} 题")
 
+        # ===== 与网站声明的题量核对 =====
+        # 页面会写「试题数量：996」。如果实际抓到的明显少，说明中途丢了题
+        # （去重误判、翻页失败、提前终止等），必须明确告知，不能默默交差。
+        if declared and len(questions) < declared:
+            gap = declared - len(questions)
+            log(f"⚠ 网站标注 {declared} 题，实际抓到 {len(questions)} 题，少了 {gap} 题。")
+            log(f"  可能原因：去重误判、翻页失败或提前终止。"
+                f"可用「重抓」再试，或对缺失区段用「分段爬取」。")
+            missing_flag = True
+        else:
+            missing_flag = False
+            if declared:
+                log(f"题量核对通过：{len(questions)}/{declared}")
+
         # ===== 完整性核对 + 自动回抓缺失项 =====
         if audit_fix and questions:
             report = audit_questions(questions)
@@ -1831,14 +2016,16 @@ def check_question_complete(q: dict) -> tuple[bool, list[str]]:
     question = (q.get('题目') or '').strip()
     opts = _normalize_options(q.get('选项') or [])
     ans = (q.get('正确答案') or '').strip()
+    ans_imgs = q.get('答案图片') or []
 
     if not question:
         missing.append('题干')
 
-    if not ans:
+    # 答案可以是文字，也可以整段是图片（论述题常见）
+    if not ans and not ans_imgs:
         missing.append('答案')
 
-    # 需要选项的题型
+    # 需要选项的题型（论述/简答/问答天然没有选项，不算缺失）
     need_opt = any(k in qtype for k in ('单选', '多选', '不定项', '选择'))
     if need_opt:
         has_opt_img = bool(q.get('选项图片'))
@@ -2049,18 +2236,27 @@ def save_to_csv(questions: list[dict[str, Any]], filepath: str) -> None:
 
 
 def save_to_json(questions: list[dict[str, Any]], filepath: str) -> None:
-    """保存题目到JSON（结构化，含选项数组）"""
+    """保存题目到JSON（结构化，含选项数组和图片 URL）"""
     structured = []
     for q in questions:
         opts = _normalize_options(q.get('选项', []))
-        structured.append({
+        item = {
             '序号': q.get('序号', ''),
             '题目类型': q.get('题目类型', ''),
             '题目': q.get('题目', ''),
             '选项': opts,
             '正确答案': q.get('正确答案', ''),
             '解析': q.get('解析', ''),
-        })
+        }
+        if q.get('图片'):
+            item['图片'] = q['图片']
+        if q.get('选项图片'):
+            item['选项图片'] = q['选项图片']
+        if q.get('答案图片'):
+            item['答案图片'] = q['答案图片']
+        if q.get('解析图片'):
+            item['解析图片'] = q['解析图片']
+        structured.append(item)
     with open(filepath, 'w', encoding='utf-8') as f:
         json.dump(structured, f, ensure_ascii=False, indent=2)
 
@@ -2251,14 +2447,22 @@ def save_to_docx(questions: list[dict[str, Any]], filepath: str,
             if i in opt_imgs:
                 add_images(opt_imgs[i], indent=0.45)
 
-        # 答案
-        ans = q.get('正确答案', '')
+        # 答案（文字 + 图片，论述题常常整段是图）
+        ans = (q.get('正确答案') or '').strip()
+        ans_imgs = q.get('答案图片') or []
         if ans:
             ap = doc.add_paragraph()
             ap.paragraph_format.left_indent = Inches(0.3)
             ar = ap.add_run(f"正确答案：{ans}")
             ar.bold = True
             ar.font.color.rgb = RGBColor(0xC0, 0x00, 0x00)
+        elif ans_imgs:
+            ap = doc.add_paragraph()
+            ap.paragraph_format.left_indent = Inches(0.3)
+            ar = ap.add_run("正确答案：（见下图）")
+            ar.bold = True
+            ar.font.color.rgb = RGBColor(0xC0, 0x00, 0x00)
+        add_images(ans_imgs, indent=0.3)
 
         # 解析
         anal = _clean_analysis(q.get('解析') or '')
@@ -2346,7 +2550,11 @@ def merge_segments(paper_id: str, num_segments: int) -> list[dict[str, Any]]:
     for seg_id in range(num_segments):
         seg_questions = load_segment_progress(paper_id, seg_id)
         for q in seg_questions:
-            key = q.get('题目', '')[:80]
+            # 与主流程一致的去重口径，避免短题干被误判重复
+            key = _question_key({
+                'question': q.get('题目', ''),
+                'options': q.get('选项') or [],
+            })
             if key and key not in seen:
                 seen.add(key)
                 all_questions.append(q)

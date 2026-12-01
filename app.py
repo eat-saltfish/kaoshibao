@@ -129,6 +129,14 @@ def method_not_allowed(e):
 MAX_TASKS = 5
 _start_time = time.time()
 
+# 导出格式 -> MIME。显式指定，避免浏览器按扩展名猜错或拒收。
+_MIME_BY_EXT = {
+    'xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    'docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    'csv': 'text/csv; charset=utf-8',
+    'json': 'application/json; charset=utf-8',
+}
+
 tasks = {}
 tasks_lock = threading.Lock()
 
@@ -169,6 +177,29 @@ def _save_rate_limit():
 _load_rate_limit()
 import atexit
 atexit.register(_save_rate_limit)
+
+
+def _archive_progress(paper_id, mode='ocr'):
+    """把现有进度文件改名归档，让新任务从第 1 题重新开始。
+
+    对应前端「重新抓取」：旧数据可能缺配图/缺选项（早期版本的问题），
+    而续爬逻辑会跳过已有题目，所以要先挪走旧进度。
+    归档而不是删除，万一重抓失败还能手动恢复。
+    """
+    from scraper_core import DATA_DIR
+    suffix = f"_{mode}" if mode and mode != 'ocr' else ''
+    src = DATA_DIR / f"progress_{paper_id}{suffix}.json"
+    if not src.exists():
+        return None
+    stamp = time.strftime('%Y%m%d_%H%M%S')
+    dst = DATA_DIR / f"progress_{paper_id}{suffix}.{stamp}.archived"
+    try:
+        src.rename(dst)
+        logger.info(f"旧进度已归档: {dst.name}")
+        return str(dst)
+    except Exception as e:
+        logger.warning(f"归档旧进度失败: {e}")
+        return None
 
 
 def new_task(paper_id, segment_id=-1, start_sequence=0, max_questions=0, mode='ocr'):
@@ -341,7 +372,7 @@ def run_task(task_id):
     task['output_file'] = str(output_file)
 
     questions = []
-    if not is_segment:
+    if not is_segment and not task.get('fresh'):
         questions = load_progress(paper_id, suffix=mode_suffix)
         if questions:
             task_log(task, f"已有进度: {len(questions)} 道题目，从第{len(questions)+1}题继续")
@@ -349,6 +380,8 @@ def run_task(task_id):
             task['total'] = len(questions)
             task['progress'] = len(questions)
             start_sequence = len(questions)
+    elif task.get('fresh'):
+        task_log(task, "重新抓取模式：已忽略旧进度，从第 1 题开始")
 
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
@@ -542,6 +575,11 @@ def start_task():
             start_sequence = data.get('start_sequence', 0)
             max_questions = data.get('max_questions', 0)
 
+        # fresh=true 表示忽略已有进度、从第 1 题重新抓。
+        # 旧数据可能缺配图、缺选项（早期版本的问题），续爬会直接跳过它们，
+        # 所以需要给用户一个「重抓」的入口。
+        fresh = bool(data.get('fresh', False))
+
         task_id = str(uuid.uuid4())[:8]
         task = new_task(
             paper_id, segment_id=segment_id,
@@ -549,7 +587,11 @@ def start_task():
             mode=mode
         )
         task['task_id'] = task_id
+        task['fresh'] = fresh
         tasks[task_id] = task
+
+    if fresh and segment_id < 0:
+        _archive_progress(paper_id, mode)
 
     thread = threading.Thread(target=run_task, args=(task_id,), daemon=True)
     thread.start()
@@ -607,7 +649,13 @@ def download_file(filename):
     filepath = OUTPUT_DIR / filename
     if not filepath.exists() or filepath.suffix != '.xlsx':
         return jsonify({'error': '文件不存在'}), 404
-    return send_file(filepath, as_attachment=True, download_name=filename)
+    # 下载名转纯 ASCII，理由见 export_paper：中文名会让部分浏览器
+    # 生成 filename=_xxx.xlsx; filename*=UTF-8''... 的双文件名，进而下载失败。
+    m = re.match(r'^.+_(\d+)\.xlsx$', filename)
+    safe_name = f"kaoshibao_{m.group(1)}.xlsx" if m else f"kaoshibao_{filepath.stem[:8]}.xlsx"
+    return send_file(filepath, as_attachment=True,
+                     download_name=safe_name,
+                     mimetype=_MIME_BY_EXT['xlsx'])
 
 
 @app.route('/api/delete-file', methods=['POST'])
@@ -897,6 +945,29 @@ def history():
     return jsonify(history_list)
 
 
+def _pick_progress(paper_id):
+    """挑出最合适的一份进度数据。
+
+    同一题库可能存在多份进度文件：
+        progress_<id>.json        早期 OCR 结果，常常没有配图
+        progress_<id>_hybrid.json 较完整，带配图
+    不能只认无后缀那份，否则导出的 Word 里一张图都没有。
+    规则：题数最多者优先，题数相同再看配图数。
+
+    返回 (questions, suffix) 或 (None, '')。
+    """
+    candidates = []
+    for sfx in ('', '_hybrid', '_dom', '_ocr'):
+        q = load_progress(paper_id, suffix=sfx)
+        if q:
+            imgs = sum(len(x.get('图片') or []) for x in q)
+            candidates.append((len(q), imgs, sfx, q))
+    if not candidates:
+        return None, ''
+    candidates.sort(key=lambda t: (t[0], t[1]), reverse=True)
+    return candidates[0][3], candidates[0][2]
+
+
 @app.route('/api/export/<paper_id>', methods=['GET'])
 def export_paper(paper_id):
     """从已保存进度导出为指定格式（csv/json/xlsx/docx）"""
@@ -909,19 +980,15 @@ def export_paper(paper_id):
     if fmt not in ('xlsx', 'csv', 'json', 'docx'):
         return jsonify({'error': '不支持的格式，可选 xlsx/csv/json/docx'}), 400
 
-    # 进度文件可能带模式后缀（_hybrid / _dom 等），按优先级查找
-    questions = load_progress(paper_id)
-    suffix_used = ''
-    if not questions:
-        for sfx in ('_hybrid', '_dom', '_ocr'):
-            q = load_progress(paper_id, suffix=sfx)
-            if q:
-                questions = q
-                suffix_used = sfx
-                break
+    # 进度文件可能带模式后缀（_hybrid / _dom / 等）。
+    # 不能只看无后缀那个：progress_<id>.json 往往是很早的 OCR 结果（无配图），
+    # 真正的完整数据在 progress_<id>_hybrid.json 里。按「题目最多、配图最多」挑。
+    questions, suffix_used = _pick_progress(paper_id)
     if not questions:
         return jsonify({'error': f'题库 {paper_id} 无进度数据，请先爬取'}), 404
-    logger.info(f"导出来源: progress_{paper_id}{suffix_used}.json（{len(questions)} 题）")
+    img_cnt = sum(len(x.get('图片') or []) for x in questions)
+    logger.info(f"导出来源: progress_{paper_id}{suffix_used}.json"
+                f"（{len(questions)} 题，{img_cnt} 张配图）")
 
     ext = fmt
     filename = f"考试宝题库_{paper_id}.{ext}"
@@ -940,7 +1007,20 @@ def export_paper(paper_id):
     except Exception as e:
         logger.exception(f"导出失败: {e}")
         return jsonify({'error': f'导出失败: {e}'}), 500
-    return send_file(filepath, as_attachment=True, download_name=filename)
+
+    # 下载文件名用纯 ASCII。
+    # 原来给的是「考试宝题库_40191318.docx」，Flask 会同时生成
+    #   filename=_40191318.docx; filename*=UTF-8''%E8%80%83...
+    # 部分浏览器（尤其 Chrome）处理不了这种双文件名，会退化成
+    # 无扩展名或 .txt，用户看到「无法从网站提取文件」。
+    # 纯 ASCII 名由所有浏览器正确处理，中文标题已放在文档正文里。
+    download_name = f"kaoshibao_{paper_id}.{ext}"
+    return send_file(
+        filepath,
+        as_attachment=True,
+        download_name=download_name,
+        mimetype=_MIME_BY_EXT[ext],
+    )
 
 
 @app.route('/api/audit/<paper_id>', methods=['GET'])
@@ -950,15 +1030,7 @@ def audit_paper(paper_id):
     if err:
         return jsonify({'error': err}), 400
 
-    questions = load_progress(paper_id)
-    suffix_used = ''
-    if not questions:
-        for sfx in ('_hybrid', '_dom', '_ocr'):
-            q = load_progress(paper_id, suffix=sfx)
-            if q:
-                questions = q
-                suffix_used = sfx
-                break
+    questions, suffix_used = _pick_progress(paper_id)
     if not questions:
         return jsonify({'error': f'题库 {paper_id} 无进度数据'}), 404
 
@@ -975,15 +1047,7 @@ def fix_paper(paper_id):
     if err:
         return jsonify({'error': err}), 400
 
-    suffix_used = ''
-    questions = load_progress(paper_id)
-    if not questions:
-        for sfx in ('_hybrid', '_dom', '_ocr'):
-            q = load_progress(paper_id, suffix=sfx)
-            if q:
-                questions = q
-                suffix_used = sfx
-                break
+    questions, suffix_used = _pick_progress(paper_id)
     if not questions:
         return jsonify({'error': f'题库 {paper_id} 无进度数据'}), 404
 
